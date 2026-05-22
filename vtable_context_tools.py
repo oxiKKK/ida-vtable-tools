@@ -21,6 +21,7 @@ ACTION_DUMP = "vtable_tools:dump_interface"
 ACTION_SET_THIS = "vtable_tools:set_this_param"
 ACTION_SLOT_INFO = "vtable_tools:slot_info"
 ACTION_ANNOTATE = "vtable_tools:annotate_methods"
+ACTION_JUMP_TO = "vtable_tools:jump_to_method"
 MENU_PATH = "VTable Tools/"
 
 MAX_SCAN_SLOTS = 2048
@@ -383,9 +384,7 @@ def _ask_annotation_mode() -> Optional[str]:
     mode_group = QtWidgets.QGroupBox("Select action")
     mode_layout = QtWidgets.QVBoxLayout(mode_group)
 
-    slot_comment_radio = QtWidgets.QRadioButton(
-        "Add a comment to each vtable slot"
-    )
+    slot_comment_radio = QtWidgets.QRadioButton("Add a comment to each vtable slot")
     rename_method_radio = QtWidgets.QRadioButton(
         "Rename each target method with slot suffix"
     )
@@ -406,15 +405,13 @@ def _ask_annotation_mode() -> Optional[str]:
 
     example_preview = QtWidgets.QPlainTextEdit()
     example_preview.setReadOnly(True)
-    example_preview.setPlainText(
-"""\
+    example_preview.setPlainText("""\
 With the comment:
 sub_18007CA60 ; 104 0x340
 
 With the method rename:
 sub_18007CA60_104_340
-"""
-    )
+""")
     preview_height = (
         example_preview.blockCount() * example_preview.fontMetrics().lineSpacing()
         + int(example_preview.document().documentMargin()) * 2
@@ -440,7 +437,9 @@ sub_18007CA60_104_340
     return ANNOTATION_MODE_SLOT_COMMENT
 
 
-def _build_slot_annotation(entry: VTableEntry, slot_index: int, vtable_start: int) -> str:
+def _build_slot_annotation(
+    entry: VTableEntry, slot_index: int, vtable_start: int
+) -> str:
     rel_off = entry.slot_ea - vtable_start
     return f"{slot_index} 0x{rel_off:X}"
 
@@ -638,6 +637,76 @@ def _set_this_param_for_entries(
             _log("Set 'this' failed: " + detail)
 
     return success, failed, failures
+
+
+def _parse_int_any_base(text: str) -> Optional[int]:
+    value = text.strip()
+    if not value:
+        return None
+    try:
+        return int(value, 0)
+    except ValueError:
+        pass
+    try:
+        return int(value, 16)
+    except ValueError:
+        return None
+
+
+def _ask_jump_target(slot_count: int, pointer_size: int) -> Optional[Tuple[str, int]]:
+    if QtWidgets is None:
+        ida_kernwin.warning(f"{QT_BINDING} is required for this dialog.")
+        return None
+
+    dialog = QtWidgets.QDialog()
+    dialog.setWindowTitle("Jump to VTable Method")
+
+    layout = QtWidgets.QVBoxLayout(dialog)
+
+    mode_group = QtWidgets.QGroupBox("Lookup by")
+    mode_layout = QtWidgets.QVBoxLayout(mode_group)
+    index_radio = QtWidgets.QRadioButton("Index (0-based)")
+    offset_radio = QtWidgets.QRadioButton("Offset (bytes from vtable start)")
+    index_radio.setChecked(True)
+    mode_layout.addWidget(index_radio)
+    mode_layout.addWidget(offset_radio)
+    layout.addWidget(mode_group)
+
+    form = QtWidgets.QFormLayout()
+    value_edit = QtWidgets.QLineEdit()
+    value_edit.setPlaceholderText("e.g. 12, 0x1E8, 0b1100")
+    form.addRow("Value:", value_edit)
+    layout.addLayout(form)
+
+    info_label = QtWidgets.QLabel(
+        f"VTable has {slot_count} slot(s). Pointer size: {pointer_size} byte(s).\n"
+        "Accepts decimal, 0x hex, 0b binary, or bare hex."
+    )
+    info_label.setWordWrap(True)
+    layout.addWidget(info_label)
+
+    buttons = QtWidgets.QDialogButtonBox(
+        QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel
+    )
+    buttons.accepted.connect(dialog.accept)
+    buttons.rejected.connect(dialog.reject)
+    layout.addWidget(buttons)
+
+    value_edit.setFocus()
+
+    if dialog.exec() != QtWidgets.QDialog.Accepted:
+        return None
+
+    parsed = _parse_int_any_base(value_edit.text())
+    if parsed is None:
+        ida_kernwin.warning("Could not parse the entered value as a number.")
+        return None
+    if parsed < 0:
+        ida_kernwin.warning("Value must be non-negative.")
+        return None
+
+    mode = "index" if index_radio.isChecked() else "offset"
+    return mode, parsed
 
 
 def _current_ea_from_ctx(ctx) -> int:
@@ -889,6 +958,45 @@ class ShowCurrentVTableSlotInfoAction(_BaseVTableAction):
         return 1
 
 
+class JumpToVTableMethodAction(_BaseVTableAction):
+    def activate(self, ctx):
+        entries = self._get_entries_or_warn(ctx)
+        if not entries:
+            return 1
+
+        step = _pointer_size()
+        result = _ask_jump_target(len(entries), step)
+        if result is None:
+            return 1
+
+        mode, value = result
+        if mode == "index":
+            index = value
+        else:
+            if value % step != 0:
+                ida_kernwin.warning(
+                    f"Offset 0x{value:X} is not aligned to pointer size ({step})."
+                )
+                return 1
+            index = value // step
+
+        if index < 0 or index >= len(entries):
+            ida_kernwin.warning(
+                f"Target out of range. VTable has {len(entries)} slot(s) "
+                f"(valid index 0..{len(entries) - 1}, "
+                f"offset 0..0x{(len(entries) - 1) * step:X})."
+            )
+            return 1
+
+        entry = entries[index]
+        _log(
+            f"Jumping to slot {index} (offset 0x{entry.slot_ea - entries[0].slot_ea:X}) "
+            f"-> 0x{entry.slot_ea:X}"
+        )
+        ida_kernwin.jumpto(entry.slot_ea)
+        return 1
+
+
 class VTablePopupHooks(ida_kernwin.UI_Hooks):
     def finish_populating_widget_popup(self, widget, popup_handle, ctx=None):
         wtype = ida_kernwin.get_widget_type(widget)
@@ -909,6 +1017,9 @@ class VTablePopupHooks(ida_kernwin.UI_Hooks):
         )
         ida_kernwin.attach_action_to_popup(
             widget, popup_handle, ACTION_SLOT_INFO, MENU_PATH
+        )
+        ida_kernwin.attach_action_to_popup(
+            widget, popup_handle, ACTION_JUMP_TO, MENU_PATH
         )
         ida_kernwin.attach_action_to_popup(
             widget, popup_handle, ACTION_ANNOTATE, MENU_PATH
@@ -957,12 +1068,21 @@ class VTableContextToolsPlugmod(ida_idaapi.plugmod_t):
             "Show current vtable method index and relative offset",
             -1,
         )
+        jump_to_desc = ida_kernwin.action_desc_t(
+            ACTION_JUMP_TO,
+            "Jump to Method...",
+            JumpToVTableMethodAction(),
+            "",
+            "Jump to a vtable slot by index or byte offset",
+            -1,
+        )
 
         ida_kernwin.register_action(rename_desc)
         ida_kernwin.register_action(dump_desc)
         ida_kernwin.register_action(annotate_desc)
         ida_kernwin.register_action(set_this_desc)
         ida_kernwin.register_action(slot_info_desc)
+        ida_kernwin.register_action(jump_to_desc)
 
         self._hooks = VTablePopupHooks()
         self._hooks.hook()
@@ -982,6 +1102,7 @@ class VTableContextToolsPlugmod(ida_idaapi.plugmod_t):
             ida_kernwin.unregister_action(ACTION_ANNOTATE)
             ida_kernwin.unregister_action(ACTION_SET_THIS)
             ida_kernwin.unregister_action(ACTION_SLOT_INFO)
+            ida_kernwin.unregister_action(ACTION_JUMP_TO)
             _log("Plugin terminated")
 
 
