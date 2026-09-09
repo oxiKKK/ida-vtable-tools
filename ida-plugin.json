@@ -2,7 +2,7 @@
   "IDAMetadataDescriptorVersion": 1,
   "plugin": {
     "name": "vtable-context-tools",
-    "version": "1.1.0",
+    "version": "1.2.0",
     "entryPoint": "vtable_context_tools.py",
     "idaVersions": [
       "9.0",

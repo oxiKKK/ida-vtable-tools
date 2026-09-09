@@ -9,6 +9,7 @@
 ### Dump a C++ interface skeleton (`.hpp`) from detected vtable slots.
 
 ```cpp
+// VTable: 0x180000000 | End (exclusive): 0x180000038 | Methods: 7 | Pointer size: 8 bytes
 class CBasePlayerController
 {
 public:
@@ -23,6 +24,12 @@ public:
     virtual void sub_1803BDDE0(); // 6 0x30
 ...
 ```
+
+### Copy vtable information to the clipboard.
+
+Right-click a vtable entry and open **VTable Tools → Copy**:
+
+![alt text](assets/copy-options.png)
 
 ### Annotate vtable slots or rename target methods with slot metadata.
 

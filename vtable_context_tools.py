@@ -18,6 +18,18 @@ import idc
 PLUGIN_NAME = "VTable Context Tools"
 ACTION_RENAME = "vtable_tools:rename_methods"
 ACTION_DUMP = "vtable_tools:dump_interface"
+ACTION_COPY = "vtable_tools:copy_interface"
+ACTION_COPY_BASE = "vtable_tools:copy_base_address"
+ACTION_COPY_COUNT = "vtable_tools:copy_method_count"
+ACTION_COPY_RTTI = "vtable_tools:copy_rtti"
+ACTION_COPY_SUMMARY = "vtable_tools:copy_llm_summary"
+COPY_ACTIONS = (
+    (ACTION_COPY, "Copy VTable", "interface"),
+    (ACTION_COPY_BASE, "Copy Base Address", "base"),
+    (ACTION_COPY_COUNT, "Copy Method Count", "count"),
+    (ACTION_COPY_RTTI, "Copy RTTI Information", "rtti"),
+    (ACTION_COPY_SUMMARY, "Copy LLM Summary", "summary"),
+)
 ACTION_SET_THIS = "vtable_tools:set_this_param"
 ACTION_SLOT_INFO = "vtable_tools:slot_info"
 ACTION_ANNOTATE = "vtable_tools:annotate_methods"
@@ -356,11 +368,15 @@ def _rename_vtable_methods(
 
 def _build_interface_text(entries: List[VTableEntry], class_name: str) -> str:
     lines: List[str] = []
+    vtable_start = entries[0].slot_ea if entries else 0
+    vtable_end = entries[-1].slot_ea + _pointer_size() if entries else 0
+    lines.append(
+        f"// VTable: 0x{vtable_start:X} | End (exclusive): 0x{vtable_end:X} | "
+        f"Methods: {len(entries)} | Pointer size: {_pointer_size()} bytes"
+    )
     lines.append(f"class {class_name}")
     lines.append("{")
     lines.append("public:")
-
-    vtable_start = entries[0].slot_ea if entries else 0
 
     for i, entry in enumerate(entries):
         method_name = _method_basename(entry, i)
@@ -832,6 +848,177 @@ class DumpVTableInterfaceAction(_BaseVTableAction):
         return 1
 
 
+def _read_rtti_uint(ea: int, size: int) -> Optional[int]:
+    if ea < 0 or not all(ida_bytes.is_loaded(ea + i) for i in range(size)):
+        return None
+    return ida_bytes.get_qword(ea) if size == 8 else ida_bytes.get_dword(ea)
+
+
+def _read_rtti_name(ea: int) -> str:
+    # Bound reads and require a terminated printable name, even without IDA strings.
+    chars = []
+    for i in range(1024):
+        if ea <= 0 or not ida_bytes.is_loaded(ea + i):
+            return ""
+        value = ida_bytes.get_byte(ea + i)
+        if value == 0:
+            return "".join(chars)
+        if not 32 <= value < 127:
+            return ""
+        chars.append(chr(value))
+    return ""
+
+
+def _msvc_rtti_summary(record: int, step: int) -> List[str]:
+    # MS ABI COL: three DWORDs, type/hierarchy references, then self RVA on x64.
+    # https://github.com/llvm/llvm-project/blob/main/clang/lib/CodeGen/MicrosoftCXXABI.cpp
+    fields = [_read_rtti_uint(record + i * 4, 4) for i in range(6 if step == 8 else 5)]
+    if any(value is None for value in fields) or fields[0] != (1 if step == 8 else 0):
+        return []
+    base = record - fields[5] if step == 8 else 0
+    if base < 0 or not fields[3] or not fields[4]:
+        return []
+    type_ea, hierarchy_ea = base + fields[3], base + fields[4]
+    name = _read_rtti_name(type_ea + 2 * step)
+    if not name.startswith((".?AV", ".?AU")) or not name.endswith("@@"):
+        return []
+    hierarchy = [_read_rtti_uint(hierarchy_ea + i * 4, 4) for i in range(4)]
+    if any(value is None for value in hierarchy) or hierarchy[0] != 0:
+        return []
+    if not 1 <= hierarchy[2] <= 4096 or not hierarchy[3]:
+        return []
+    return [
+        "RTTI ABI: MSVC",
+        f"Complete object locator: 0x{record:X}",
+        f"Type descriptor: 0x{type_ea:X}",
+        f"Type name (raw): {name}",
+        f"Class hierarchy descriptor: 0x{hierarchy_ea:X}",
+        f"Hierarchy entries (including self): {hierarchy[2]}",
+        f"Object offset: 0x{fields[1]:X}",
+        f"Constructor displacement offset: 0x{fields[2]:X}",
+    ]
+
+
+def _itanium_rtti_summary(start: int, record: int, step: int) -> List[str]:
+    # https://itanium-cxx-abi.github.io/cxx-abi/abi.html#vtable-components
+    type_vtable = _read_rtti_uint(record, step)
+    name_ea = _read_rtti_uint(record + step, step)
+    offset = _read_rtti_uint(start - 2 * step, step)
+    if not type_vtable or not name_ea or offset is None:
+        return []
+    if not ida_bytes.is_mapped(type_vtable):
+        return []
+    name = _read_rtti_name(name_ea)
+    # Class type encodings start with a length or N (nested name), optionally *.
+    if not re.fullmatch(r"\*?(?:[1-9][0-9]*|N)[A-Za-z0-9_.$]+", name):
+        return []
+    bits = step * 8
+    if offset & (1 << (bits - 1)):
+        offset -= 1 << bits
+    return [
+        "RTTI ABI: Itanium (probable)",
+        f"Typeinfo address: 0x{record:X}",
+        f"Type name (raw): {name}",
+        f"Typeinfo vtable: 0x{type_vtable:X}",
+        f"Offset to top: {offset}",
+    ]
+
+
+def _build_rtti_text(entries: List[VTableEntry]) -> str:
+    start = entries[0].slot_ea
+    lines = [f"VTable base address: 0x{start:X}"]
+    symbol = ida_name.get_name(start)
+    if symbol:
+        lines.append(f"VTable symbol: {symbol}")
+    step = _pointer_size()
+    record = _read_rtti_uint(start - step, step)
+    details = []
+    if record and record != ida_idaapi.BADADDR:
+        details = _msvc_rtti_summary(record, step) or _itanium_rtti_summary(start, record, step)
+    lines.extend(details or ["RTTI: Not detected (absent, unreadable, or unsupported layout)."])
+    return "\n".join(lines) + "\n"
+
+
+def _build_llm_summary(entries: List[VTableEntry]) -> str:
+    start = entries[0].slot_ea
+    step = _pointer_size()
+    class_name = _guess_class_type_name(entries) or "VTableInterface"
+    lines = [
+        "# VTable analysis context",
+        f"Input file: {ida_nalt.get_root_filename()}",
+        f"Image base: 0x{ida_nalt.get_imagebase():X}",
+        f"Pointer size: {step} bytes",
+        f"Inferred class name: {class_name}",
+        f"Detected method slots: {len(entries)}",
+        f"Unique target functions: {len({entry.func_ea for entry in entries})}",
+        f"Detected slot range: 0x{start:X}..0x{entries[-1].slot_ea:X} (inclusive)",
+        "",
+        "## RTTI",
+        _build_rtti_text(entries).rstrip(),
+        "",
+        "## Interface skeleton",
+        "```cpp",
+        _build_interface_text(entries, class_name).rstrip(),
+        "```",
+        "",
+        "## Method slots",
+    ]
+    for index, entry in enumerate(entries):
+        lines.extend([
+            "",
+            f"### Slot {index} | offset 0x{entry.slot_ea - start:X}",
+            f"Slot address: 0x{entry.slot_ea:X}",
+            f"Pointer target: 0x{entry.func_ptr:X}",
+            f"Function start: 0x{entry.func_ea:X}",
+            f"Name: {entry.func_name}",
+            f"Signature: {entry.signature or '(unavailable)'}",
+        ])
+        for repeatable in (0, 1):
+            suffix = " (repeatable)" if repeatable else ""
+            slot_comment = idc.get_cmt(entry.slot_ea, repeatable)
+            func_comment = idc.get_func_cmt(entry.func_ea, repeatable)
+            if slot_comment:
+                lines.append(f"Slot comment{suffix}: {slot_comment}")
+            if func_comment:
+                lines.append(f"Function comment{suffix}: {func_comment}")
+    return "\n".join(lines) + "\n"
+
+
+class CopyVTableAction(_BaseVTableAction):
+    def __init__(self, kind: str, label: str):
+        super().__init__()
+        self.kind = kind
+        self.label = label
+
+    def activate(self, ctx):
+        entries = self._get_entries_or_warn(ctx)
+        if not entries:
+            return 1
+
+        try:
+            if self.kind == "interface":
+                class_name = _guess_class_type_name(entries) or "VTableInterface"
+                text = _build_interface_text(entries, class_name)
+            elif self.kind == "base":
+                text = f"0x{entries[0].slot_ea:X}"
+            elif self.kind == "count":
+                text = str(len(entries))
+            elif self.kind == "summary":
+                text = _build_llm_summary(entries)
+            else:
+                text = _build_rtti_text(entries)
+            clipboard = QtWidgets.QApplication.clipboard()
+            if clipboard is None:
+                raise RuntimeError("The clipboard is unavailable.")
+            clipboard.setText(text)
+        except Exception as exc:
+            ida_kernwin.warning(f"{self.label} failed:\n\n{exc}")
+            return 1
+
+        _log(f"{self.label}: copied to clipboard")
+        return 1
+
+
 class AnnotateVTableMethodsAction(_BaseVTableAction):
     def activate(self, ctx):
         entries = self._get_entries_or_warn(ctx)
@@ -1012,6 +1199,8 @@ class VTablePopupHooks(ida_kernwin.UI_Hooks):
             widget, popup_handle, ACTION_RENAME, MENU_PATH
         )
         ida_kernwin.attach_action_to_popup(widget, popup_handle, ACTION_DUMP, MENU_PATH)
+        for action_id, _, _ in COPY_ACTIONS:
+            ida_kernwin.attach_action_to_popup(widget, popup_handle, action_id, MENU_PATH + "Copy/")
         ida_kernwin.attach_action_to_popup(
             widget, popup_handle, ACTION_SET_THIS, MENU_PATH
         )
@@ -1079,6 +1268,11 @@ class VTableContextToolsPlugmod(ida_idaapi.plugmod_t):
 
         ida_kernwin.register_action(rename_desc)
         ida_kernwin.register_action(dump_desc)
+        for action_id, label, kind in COPY_ACTIONS:
+            ida_kernwin.register_action(ida_kernwin.action_desc_t(
+                action_id, label, CopyVTableAction(kind, label), "",
+                f"{label} to the clipboard", -1,
+            ))
         ida_kernwin.register_action(annotate_desc)
         ida_kernwin.register_action(set_this_desc)
         ida_kernwin.register_action(slot_info_desc)
@@ -1099,6 +1293,8 @@ class VTableContextToolsPlugmod(ida_idaapi.plugmod_t):
         finally:
             ida_kernwin.unregister_action(ACTION_RENAME)
             ida_kernwin.unregister_action(ACTION_DUMP)
+            for action_id, _, _ in COPY_ACTIONS:
+                ida_kernwin.unregister_action(action_id)
             ida_kernwin.unregister_action(ACTION_ANNOTATE)
             ida_kernwin.unregister_action(ACTION_SET_THIS)
             ida_kernwin.unregister_action(ACTION_SLOT_INFO)
