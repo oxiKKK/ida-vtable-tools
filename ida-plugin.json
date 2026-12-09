@@ -2,13 +2,15 @@
   "IDAMetadataDescriptorVersion": 1,
   "plugin": {
     "name": "vtable-context-tools",
-    "version": "1.2.0",
+    "version": "1.2.1",
     "entryPoint": "vtable_context_tools.py",
     "idaVersions": [
       "9.0",
       "9.1",
       "9.2",
-      "9.3"
+      "9.3",
+      "9.4",
+      "9.5"
     ],
     "description": "Adds right-click actions for probable vtable entries so you can rename methods, dump interface skeletons, inspect slot info, set the 'this' parameter, and more...",
     "license": "UNLICENSED",
