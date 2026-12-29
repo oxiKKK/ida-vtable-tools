@@ -66,3 +66,7 @@ CEngineClient__sub_18007C450_61_1E8
 Pick **Jump to Method...** from the context menu inside a vtable, then enter either a 0-based index or a byte offset. The value accepts decimal, `0x` hex, `0b` binary, or bare hex. The cursor is moved to the matching slot.
 
 ![](assets/jump-to.png)
+
+## License
+
+MIT License - see [LICENSE](LICENSE) for details.
