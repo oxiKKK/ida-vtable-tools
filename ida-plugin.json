@@ -13,7 +13,7 @@
       "9.5"
     ],
     "description": "Adds right-click actions for probable vtable entries so you can rename methods, dump interface skeletons, inspect slot info, set the 'this' parameter, and more...",
-    "license": "UNLICENSED",
+    "license": "MIT",
     "categories": [
       "api-scripting-and-automation"
     ],
